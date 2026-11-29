@@ -11,7 +11,7 @@ import type {
 } from '@deepseek-ai/dsh-api-remotes/client'
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
 import {
-  ModelsSection, needsSetup, providerCopy, providerTargetLabel, removeProviderProfile,
+  ModelsSection, needsSetup, providerCopy, providerTargetLabel, removeBuiltinProvider, removeProviderProfile,
 } from '../src/client/ModelsSection.tsx'
 import type { ModelsSectionInjected, ModelsSectionProps } from '../src/client/ModelsSection.tsx'
 import { ApiKeyInput } from '../src/client/ApiKeyInput.tsx'
@@ -189,6 +189,17 @@ function wireNamespaces(): SettingsNamespaceView[] {
       autoGenerate: true, applies: 'live',
       secrets: [],
       revision: 0,
+    },
+    {
+      ns: 'ui-settings-models',
+      schema: JSON.parse(JSON.stringify(Schema.object({
+        credentialOnboarding: Schema.boolean().default(true),
+        removedProviders: Schema.array(Schema.string()).default([]),
+      }).toJSON())) as JsonValue,
+      value: { credentialOnboarding: true, removedProviders: [] },
+      autoGenerate: true, applies: 'live',
+      secrets: [],
+      revision: 2,
     },
   ]
 }
@@ -439,8 +450,8 @@ describe('ModelsSection', () => {
   it('lays out a pi-ai provider row as a pi-ai route with the config it runs with, and offers no removal', async () => {
     const { controller, mutate } = await mountFace(await withProviderRows())
     const rows = new Map(controller.store.getSnapshot().rows.map(row => [row.entry.provider, row]))
-    expect(rows.get('team-gateway')).toMatchObject({ configured: true, removable: false, adapterNs: 'llm-pi-ai', apiKeyEnv: 'TEAM_KEY' })
-    expect(rows.get('bundle-gateway')).toMatchObject({ configured: true, removable: false, adapterNs: 'llm-pi-ai' })
+    expect(rows.get('team-gateway')).toMatchObject({ configured: true, adapterNs: 'llm-pi-ai', apiKeyEnv: 'TEAM_KEY' })
+    expect(rows.get('bundle-gateway')).toMatchObject({ configured: true, adapterNs: 'llm-pi-ai' })
     expect(screen.queryByRole('button', { name: providerCopy(en.removeProvider, TEAM_TARGET) })).toBeNull()
 
     const edit = screen.getByRole('button', { name: providerCopy(en.editProvider, TEAM_TARGET) })
@@ -958,7 +969,6 @@ describe('ModelsSection', () => {
     const row = (credential: ProviderRow['credential']): ProviderRow => ({
       entry,
       configured: true,
-      removable: false,
       adapterNs: 'llm-deepseek',
       apiKeyEnv: 'X',
       credential,
@@ -1940,6 +1950,126 @@ describe('ModelsSection', () => {
     fireEvent.change(replaceSavedKey(), { target: { value: 'sk-live' } })
     fireEvent.click(screen.getByText(en.apply))
     await waitFor(() => { expect(set).toHaveBeenCalledTimes(1) })
+  })
+
+  /**
+   * A scripted page that records the removed-provider writes it receives and
+   * answers the next describe with them, as the Host would.
+   */
+  function removalFace(fail = false) {
+    const removed: string[] = []
+    const scripted = scriptedFace()
+    scripted.face.settings.describe.mockImplementation(() => Promise.resolve(remoteOk({
+      writable: true,
+      hasDocument: false,
+      namespaces: wireNamespaces().map(namespace => namespace.ns === 'ui-settings-models'
+        ? { ...namespace, value: { credentialOnboarding: true, removedProviders: [...removed] }, revision: 3 }
+        : namespace),
+    })))
+    const mutate = vi.fn((ns: string, ops: Array<{ op: string; path: string[]; value?: JsonValue }>) => {
+      if (fail) return Promise.resolve(remoteFail('the host refused', 'settings/rejected'))
+      const namespace = wireNamespaces().find(view => view.ns === ns)!
+      for (const op of ops) {
+        if (ns !== 'ui-settings-models' || op.path[0] !== 'removedProviders') continue
+        if (op.op === 'unset') removed.splice(0)
+        else removed.splice(0, removed.length, ...op.value as string[])
+      }
+      return Promise.resolve(remoteOk({ ...namespace, value: { ...namespace.value as object, removedProviders: [...removed] } }))
+    })
+    scripted.face.settings.mutate = mutate
+    return { ...scripted, mutate, removed }
+  }
+
+  it('removes a built-in provider from the page without touching its configuration', async () => {
+    const { mutate, unset } = await mountFace(removalFace())
+    const row = screen.getByRole('button', { name: deepSeekCopy(en.editProvider) }).closest('li')!
+    fireEvent.click(within(row).getByRole('button', { name: deepSeekCopy(en.removeProvider) }))
+    const dialog = screen.getByRole('dialog', { name: deepSeekCopy(en.deleteTitle) })
+    // A built-in route is a composition fact: the page records the removal and
+    // keeps the configuration and the deployment's credential reference.
+    expect(dialog.textContent).toContain(deepSeekCopy(en.deleteBuiltinDescription))
+    expect(dialog.textContent).not.toContain(deepSeekCopy(en.deleteDescription))
+    fireEvent.click(within(dialog).getByRole('button', { name: deepSeekCopy(en.deleteConfirm) }))
+    await waitFor(() => {
+      expect(mutate).toHaveBeenCalledWith(
+        'ui-settings-models',
+        [{ op: 'set', path: ['removedProviders'], value: ['deepseek-official'] }],
+        3,
+      )
+    })
+    expect(unset).not.toHaveBeenCalled()
+    // The reloaded page no longer lists it, and its row had no editor write.
+    await waitFor(() => {
+      expect(screen.queryByRole('button', { name: deepSeekCopy(en.editProvider) })).toBeNull()
+    })
+    expect(screen.queryByRole('dialog', { name: deepSeekCopy(en.deleteTitle) })).toBeNull()
+    expect(screen.getByRole('button', { name: openaiCopy(en.editProvider) })).toBeTruthy()
+  })
+
+  it('records a removal once when the route is already removed', async () => {
+    const scripted = removalFace()
+    scripted.removed.push('deepseek-official')
+    const controller = new ModelsSettingsStore(ctxWith(scripted.face), settingsSchema, new SettingsDescribeMirror(ctxWith(scripted.face)))
+    await controller.load()
+    const failure = await removeBuiltinProvider(operationsWith(scripted.face), controller, DEEPSEEK_TARGET)
+    expect(failure).toBeUndefined()
+    expect(scripted.mutate).toHaveBeenCalledWith(
+      'ui-settings-models',
+      [{ op: 'set', path: ['removedProviders'], value: ['deepseek-official'] }],
+      3,
+    )
+  })
+
+  it('keeps a refused removal in its dialog with the host message', async () => {
+    const { mutate } = await mountFace(removalFace(true))
+    fireEvent.click(screen.getByRole('button', { name: deepSeekCopy(en.removeProvider) }))
+    const dialog = screen.getByRole('dialog', { name: deepSeekCopy(en.deleteTitle) })
+    fireEvent.click(within(dialog).getByRole('button', { name: deepSeekCopy(en.deleteConfirm) }))
+    await waitFor(() => { expect(mutate).toHaveBeenCalledOnce() })
+    expect((await within(dialog).findByText('the host refused')).textContent).toBe('the host refused')
+    expect(screen.getByRole('dialog', { name: deepSeekCopy(en.deleteTitle) })).toBe(dialog)
+    expect(screen.getByRole('button', { name: deepSeekCopy(en.editProvider) })).toBeTruthy()
+  })
+
+  it('adds a removed provider back through the add card', async () => {
+    const scripted = removalFace()
+    scripted.removed.push('deepseek-official')
+    const { mutate } = await mountFace(scripted)
+    // The page does not list it, but the add card still offers the route.
+    expect(screen.queryByRole('button', { name: deepSeekCopy(en.editProvider) })).toBeNull()
+    fireEvent.click(screen.getByText(en.add))
+    const select = screen.getByLabelText<HTMLSelectElement>(en.provider)
+    expect([...select.options].map(option => option.value)).toContain('deepseek-official')
+    expect(select.value).toBe('deepseek-official')
+    expect(screen.queryByRole('textbox', { name: en.customRoute })).toBeNull()
+    fireEvent.click(screen.getByText(en.apply))
+    await waitFor(() => {
+      // An empty list clears the field, so a restored profile keeps no override.
+      expect(mutate).toHaveBeenCalledWith(
+        'ui-settings-models',
+        [{ op: 'unset', path: ['removedProviders'] }],
+        3,
+      )
+    })
+    // The row returns once the removal is gone, announced as a saved provider.
+    expect(await screen.findByRole('button', { name: deepSeekCopy(en.editProvider) })).toBeTruthy()
+    expect((await screen.findByRole('status')).textContent).toBe(deepSeekCopy(en.savedProvider))
+  })
+
+  it('reports a refused re-add instead of announcing the provider as saved', async () => {
+    const scripted = removalFace(true)
+    scripted.removed.push('deepseek-official')
+    await mountFace(scripted)
+    fireEvent.click(screen.getByText(en.add))
+    fireEvent.click(screen.getByText(en.apply))
+    const alert = await screen.findByRole('alert')
+    expect(alert.textContent).toBe(
+      en.restoreFailed
+        .replace('{provider}', () => deepSeekCopy('{provider}'))
+        .replace('{error}', () => 'the host refused'),
+    )
+    expect(screen.queryByRole('status')).toBeNull()
+    expect(screen.queryByRole('button', { name: deepSeekCopy(en.editProvider) })).toBeNull()
   })
 
   it('requires confirmation before removing a user-added provider', async () => {

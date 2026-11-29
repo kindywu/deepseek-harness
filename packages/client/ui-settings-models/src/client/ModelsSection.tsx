@@ -19,8 +19,11 @@
  * orphan the answer. Each card kind owns its own open state, so closing one
  * never discards a draft in another. Every
  * mutation writes through the wire, while a provider removal first requires
- * confirmation; the page re-renders from pushed invalidations or the
- * post-apply reload.
+ * confirmation. A user-added profile is removed with the credential this page
+ * stores for it; a built-in provider is a composition fact the page cannot
+ * remove, so its deletion records the decision in this page's own namespace and
+ * keeps every layer and credential, and the add card is the way back. The page
+ * re-renders from pushed invalidations or the post-apply reload.
  */
 
 import { useId, useState } from 'react'
@@ -31,8 +34,11 @@ import type { LlmNativeAuth, SettingsNamespaceView } from '@deepseek-ai/dsh-api-
 // Type-only: pulls this package's SlotMap merge (the two Models child slots).
 import type {} from './slot-contract.ts'
 import { CustomProviderCard } from './CustomProviderCard.tsx'
-import { deriveKeyRef, PI_AI_ADAPTER_NS, PI_AI_PROFILE_PATH, protocolChoices, providerUsable, reasoningLevelChoices } from './store.ts'
-import type { ModelsSettingsStore, ProviderRow } from './store.ts'
+import {
+  deriveKeyRef, MODELS_SETTINGS_NS, PI_AI_ADAPTER_NS, PI_AI_PROFILE_PATH, protocolChoices, providerUsable,
+  REMOVED_PROVIDERS_FIELD, reasoningLevelChoices,
+} from './store.ts'
+import type { ModelsSettingsStore, ProviderRemoval, ProviderRow } from './store.ts'
 import type { ModelsOperations } from './operations.ts'
 import type { SettingsSchemaOperations } from './schema-operations.ts'
 import { ProviderEditor, type ProviderEditorProps } from './ProviderEditor.tsx'
@@ -92,6 +98,8 @@ interface EditorTarget extends ProviderIdentity {
   settingsPath: readonly string[]
   /** Writable credential identified under this page's conventional reference. */
   credentialRef?: string
+  /** How the page deletes this row, when it offers deletion at all. */
+  removal?: ProviderRemoval
   /** The adapter reports this route as one it does not ship (see {@link ProviderEditorProps.declared}). */
   declared?: boolean
   /** The route's catalog endpoint (see {@link ProviderEditorProps.defaultBaseURL}). */
@@ -176,8 +184,78 @@ export async function removeProviderProfile(
     undefined,
   )
   if (written.kind !== 'written') return written.message
+  controller.acceptNamespaceWrite(written.view)
   await controller.load()
   return undefined
+}
+
+/**
+ * Write this page's own removed-provider list, keeping the read it was derived
+ * from as the write's fence.
+ * @param operations - the page's Host operations.
+ * @param controller - the page store to read the current decision and refresh.
+ * @param change - derives the next list from the current one.
+ * @returns the failure message, or undefined once the write and reload landed.
+ */
+async function writeRemovedProviders(
+  operations: ModelsOperations,
+  controller: ModelsSettingsStore,
+  change: (removed: readonly string[]) => readonly string[],
+): Promise<string | undefined> {
+  const state = controller.store.getSnapshot()
+  const namespace = state.namespaces.get(MODELS_SETTINGS_NS)
+  /* v8 ignore next -- the page offers no such deletion without its own namespace */
+  if (namespace === undefined) return 'the models settings namespace is unavailable'
+  const next = change(state.removedProviders)
+  // An empty list leaves no decision behind, so the field is cleared instead of
+  // stored: the profile patch keeps no permanent override for a person who
+  // removed a provider once and put it back.
+  const written = await operations.writeSettings(
+    MODELS_SETTINGS_NS,
+    [next.length === 0
+      ? { op: 'unset', path: [REMOVED_PROVIDERS_FIELD] }
+      : { op: 'set', path: [REMOVED_PROVIDERS_FIELD], value: [...next] }],
+    namespace.revision,
+  )
+  if (written.kind !== 'written') return written.message
+  controller.acceptNamespaceWrite(written.view)
+  await controller.load()
+  return undefined
+}
+
+/**
+ * Remove one built-in provider from the page. The route is a composition fact,
+ * so the page records the decision instead of touching it or its credential;
+ * the add card adds it back.
+ * @param operations - the page's Host operations.
+ * @param controller - the page store to refresh.
+ * @param target - the provider to stop listing.
+ * @returns the failure message, or undefined once the write and reload landed.
+ */
+export async function removeBuiltinProvider(
+  operations: ModelsOperations,
+  controller: ModelsSettingsStore,
+  target: ProviderIdentity,
+): Promise<string | undefined> {
+  return writeRemovedProviders(operations, controller, removed => removed.includes(target.provider)
+    ? removed
+    : [...removed, target.provider])
+}
+
+/**
+ * Put one removed provider back on the page, which the add card does once the
+ * person adopts it there.
+ * @param operations - the page's Host operations.
+ * @param controller - the page store to refresh.
+ * @param provider - the route id to list again.
+ * @returns the failure message, or undefined once the write and reload landed.
+ */
+export async function restoreBuiltinProvider(
+  operations: ModelsOperations,
+  controller: ModelsSettingsStore,
+  provider: string,
+): Promise<string | undefined> {
+  return writeRemovedProviders(operations, controller, removed => removed.filter(candidate => candidate !== provider))
 }
 
 /**
@@ -224,6 +302,7 @@ function targetOf(row: ProviderRow): EditorTarget {
     settingsNs: row.entry.settingsNs,
     settingsPath: row.entry.settingsPath,
     ...credentialRef === undefined ? {} : { credentialRef },
+    ...row.removal === undefined ? {} : { removal: row.removal },
     // Only declared routes may expose route-owned fields.
     ...row.entry.declared === true ? { declared: true } : {},
     ...row.entry.defaultBaseURL === undefined ? {} : { defaultBaseURL: row.entry.defaultBaseURL },
@@ -263,6 +342,8 @@ function Loaded({ injected, renderSlot }: { injected: ModelsSectionFace; renderS
   const snapshot = injected.useSnapshot(value => value)
   const state = { ...snapshot, rows: snapshot.rows.map(row => row.entry.provider === 'deepseek-account'
     ? { ...row, entry: { ...row.entry, displayName: t('deepSeekAccount') } } : row) }
+  /** Routes this profile removed from the page; the add card lists them again. */
+  const removed = new Set(snapshot.removedProviders)
   /** A new or failed surface waits for a current snapshot; background refreshes preserve its drafts. */
   const [hasReadySnapshot, setHasReadySnapshot] = useState(state.status === 'ready')
   if (state.status === 'ready' && !hasReadySnapshot) setHasReadySnapshot(true)
@@ -281,6 +362,7 @@ function Loaded({ injected, renderSlot }: { injected: ModelsSectionFace; renderS
   const [deleting, setDeleting] = useState(false)
   const [deleteFailure, setDeleteFailure] = useState<string | undefined>(undefined)
   const [savedTarget, setSavedTarget] = useState<ProviderIdentity | undefined>(undefined)
+  const [restoreFailure, setRestoreFailure] = useState<{ label: string; message: string } | undefined>(undefined)
   const [dismissedSetup, setDismissedSetup] = useState<ReadonlySet<string>>(() => new Set())
 
   const announceSaved = (target: ProviderIdentity): void => {
@@ -304,9 +386,27 @@ function Loaded({ injected, renderSlot }: { injected: ModelsSectionFace; renderS
     setCustomBusy(false)
   }
 
+  /**
+   * Close one editor. A removed provider returns to the page through the add
+   * card, so saving there also clears its removal before the page reports the
+   * provider as saved: the announcement names the refreshed directory, which
+   * lists it again only after that write landed.
+   */
   const closeEditor = (changed: boolean, target: ProviderIdentity): void => {
     closeAdd()
-    if (changed) announceSaved(target)
+    if (!changed) return
+    if (!removed.has(target.provider)) {
+      announceSaved(target)
+      return
+    }
+    void restoreBuiltinProvider(operations, controller, target.provider).then((failure) => {
+      if (failure === undefined) {
+        setRestoreFailure(undefined)
+        announceSaved(target)
+        return
+      }
+      setRestoreFailure({ label: providerTargetLabel(target), message: failure })
+    })
   }
 
   /**
@@ -332,7 +432,9 @@ function Loaded({ injected, renderSlot }: { injected: ModelsSectionFace; renderS
     if (deleteTarget === undefined || deleting) return
     setDeleting(true)
     setDeleteFailure(undefined)
-    void removeProviderProfile(operations, controller, deleteTarget)
+    void (deleteTarget.removal === 'built-in'
+      ? removeBuiltinProvider(operations, controller, deleteTarget)
+      : removeProviderProfile(operations, controller, deleteTarget))
       .then((failure) => {
         if (failure !== undefined) {
           setDeleteFailure(failure)
@@ -379,11 +481,15 @@ function Loaded({ injected, renderSlot }: { injected: ModelsSectionFace; renderS
   // One fact decides both first-run postures on this page and the onboarding
   // step: whether the user already has a provider to talk to.
   const anyUsable = state.rows.some(providerUsable)
-  const configured = state.rows.filter(row => row.configured)
+  const configured = state.rows.filter(row => row.configured && !removed.has(row.entry.provider))
   const configurable = state.rows.filter(row => state.namespaces.has(row.entry.settingsNs))
+  // A removed provider configured already is not dormant, but the add card is
+  // the only place that lists it again, so it rides the same list.
   const addable: AddableRow[] = state.rows.flatMap((row) => {
     const namespace = state.namespaces.get(row.entry.settingsNs)
-    return namespace === undefined || row.configured ? [] : [{ row, namespace }]
+    if (namespace === undefined) return []
+    if (row.configured && !removed.has(row.entry.provider)) return []
+    return [{ row, namespace }]
   })
   // Hand-declared routes live in the pi-ai namespace, which is also the only
   // one whose schema names the protocols one may speak; without it mounted
@@ -436,6 +542,15 @@ function Loaded({ injected, renderSlot }: { injected: ModelsSectionFace; renderS
         : (
           <p className={styles['savedNotice']} role="status" aria-live="polite">
             {providerCopy(t('savedProvider'), savedIdentity)}
+          </p>
+        )}
+      {restoreFailure === undefined
+        ? null
+        : (
+          <p className={styles['error']} role="alert">
+            {t('restoreFailed')
+              .replace('{provider}', () => restoreFailure.label)
+              .replace('{error}', () => restoreFailure.message)}
           </p>
         )}
       <ul className={styles['rows']}>
@@ -543,8 +658,9 @@ function Loaded({ injected, renderSlot }: { injected: ModelsSectionFace; renderS
                         {t('edit')}
                       </button>
                     )}
-                  {row.removable
-                    ? (
+                  {row.removal === undefined
+                    ? null
+                    : (
                       <button
                         type="button"
                         className={styles['dangerButton']}
@@ -553,14 +669,14 @@ function Loaded({ injected, renderSlot }: { injected: ModelsSectionFace; renderS
                         onClick={() => {
                           if (controller.store.getSnapshot().status !== 'ready') return
                           setSavedTarget(undefined)
+                          setRestoreFailure(undefined)
                           setDeleteFailure(undefined)
                           setDeleteTarget(target)
                         }}
                       >
                         {t('remove')}
                       </button>
-                    )
-                    : null}
+                    )}
                 </span>
               </div>
               {error}
@@ -730,6 +846,7 @@ function Loaded({ injected, renderSlot }: { injected: ModelsSectionFace; renderS
                     const first = addable[0]
                     const initial: AddMode = catalogEnabled ? 'catalog' : 'custom'
                     setSavedTarget(undefined)
+                    setRestoreFailure(undefined)
                     setEditing(first === undefined ? undefined : targetOf(first.row))
                     setAddMode(initial)
                     setVisited(new Set([initial]))
@@ -751,12 +868,14 @@ function Loaded({ injected, renderSlot }: { injected: ModelsSectionFace; renderS
         closeLabel={t('close')}
         description={deleteTarget === undefined
           ? ''
-          : providerCopy(
-            deleteTarget.credentialRef === undefined
-              ? t('deleteDescription')
-              : t('deleteDescriptionWithCredential'),
-            deleteTarget,
-          )}
+          : deleteTarget.removal === 'built-in'
+            ? providerCopy(t('deleteBuiltinDescription'), deleteTarget)
+            : providerCopy(
+              deleteTarget.credentialRef === undefined
+                ? t('deleteDescription')
+                : t('deleteDescriptionWithCredential'),
+              deleteTarget,
+            )}
         className={styles['deleteDialog'] as string}
         footer={(
           <>
