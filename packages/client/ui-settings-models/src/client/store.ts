@@ -19,6 +19,12 @@ import type { SettingsSchemaOperations } from './schema-operations.ts'
 /** Row id of the pi-ai adapter, whose `providers` dict holds the pi-ai routes that the page adds and edits. */
 export const PI_AI_ADAPTER_NS = 'llm-pi-ai'
 
+/** Settings namespace of this page's own Host entry, which owns the removed-provider decision. */
+export const MODELS_SETTINGS_NS = 'ui-settings-models'
+
+/** Field of {@link MODELS_SETTINGS_NS} naming the routes this profile removed from the page. */
+export const REMOVED_PROVIDERS_FIELD = 'removedProviders'
+
 /**
  * Path of a route's profile in the pi-ai adapter's own form. Any route key
  * walks a dict schema to the same profile node, so the path names one that
@@ -114,8 +120,8 @@ export interface ProviderRow {
   entry: ProviderDirectoryEntry
   /** Whether any layer configures this provider (its profile resolves). */
   configured: boolean
-  /** Whether the user layer alone carries the profile (removal restores the base). */
-  removable: boolean
+  /** How the page deletes this provider, or absent when it offers no deletion. */
+  removal?: ProviderRemoval
   /** Namespace of the adapter that serves the route (see {@link adapterNsOf}). */
   adapterNs: string
   /** The credential reference the resolved profile names, when one does. */
@@ -133,6 +139,14 @@ export interface ProviderRow {
   credentialChecks?: Readonly<Record<string, CredentialInfo>>
 }
 
+/**
+ * What deleting one row does: `profile` removes the user-layer configuration
+ * (the provider falls back to its composition layer), while `built-in` applies
+ * to a provider served by its own whole-section entry — a composition fact the
+ * page cannot remove — and records the removal instead.
+ */
+export type ProviderRemoval = 'profile' | 'built-in'
+
 /** Page snapshot. */
 export interface ModelsSettingsState {
   status: 'idle' | 'loading' | 'ready' | 'error'
@@ -144,6 +158,8 @@ export interface ModelsSettingsState {
   writable: boolean
   /** Every configurable provider joined with its configured/credential state. */
   rows: readonly ProviderRow[]
+  /** Route ids this profile removed from the page, in stored order. */
+  removedProviders: readonly string[]
   /** Namespace views by ns, for the editor's schema/layers/secrets. */
   namespaces: ReadonlyMap<string, SettingsNamespaceView>
 }
@@ -217,11 +233,30 @@ function apiKeyEnvOf(
   return typeof ref === 'string' && ref.length > 0 ? ref : undefined
 }
 
+/**
+ * The routes this profile removed from the page, read from this page's own
+ * settings namespace. A deployment that does not mount that entry keeps none,
+ * and a malformed stored value reads as none rather than failing the page.
+ * @param view - the namespace view of this page's Host entry, when mounted.
+ * @param schema - settings schema operations.
+ * @returns the removed route ids, in stored order.
+ */
+export function removedProvidersOf(
+  view: SettingsNamespaceView | undefined,
+  schema: SettingsSchemaOperations,
+): string[] {
+  if (view === undefined) return []
+  const value = schema.getPath(view.value, [REMOVED_PROVIDERS_FIELD])
+  return Array.isArray(value)
+    ? value.filter((candidate): candidate is string => typeof candidate === 'string')
+    : []
+}
+
 /** The models settings page controller (one per settings surface). */
 export class ModelsSettingsStore {
   /** The snapshot the section renders from (uSES-safe store). */
   readonly store: SnapshotStore<ModelsSettingsState> = createSnapshotStore<ModelsSettingsState>({
-    status: 'idle', error: null, credentialError: null, writable: false, rows: [], namespaces: new Map(),
+    status: 'idle', error: null, credentialError: null, writable: false, rows: [], removedProviders: [], namespaces: new Map(),
   })
 
   /** Latest load wins; an older response never overwrites a newer one. */
@@ -284,19 +319,39 @@ export class ModelsSettingsStore {
     const writable = mirrored.view.writable
     const views: readonly SettingsNamespaceView[] = mirrored.view.namespaces
     const namespaces = new Map(views.map(view => [view.ns, view]))
+    const removedProviders = removedProvidersOf(namespaces.get(MODELS_SETTINGS_NS), this.schema)
+    const removed = new Set(removedProviders)
+    // A provider served by its own whole-section entry is a composition fact,
+    // not a profile the page can unset; removal records the decision instead,
+    // and the add card is the only way back. Without this page's own namespace
+    // there is no place to record it, so the page offers no such deletion.
+    const recordsRemovals = namespaces.has(MODELS_SETTINGS_NS)
     const rows: ProviderRow[] = providers.map((entry) => {
       const namespace = namespaces.get(entry.settingsNs)
       const configured = namespace !== undefined
         && (entry.settingsPath.length === 0 || this.schema.getPath(namespace.value, entry.settingsPath) !== undefined)
-      const removable = namespace !== undefined
+      const adapterNs = namespace === undefined
+        ? entry.settingsNs
+        : adapterNsOf(namespace, namespaces.get(PI_AI_ADAPTER_NS), this.schema)
+      const profileRemoval = namespace !== undefined
         && entry.settingsPath.length > 0
         && this.schema.hasPath(namespace.user, entry.settingsPath)
         && !this.schema.hasPath(namespace.base, entry.settingsPath)
+      const builtInRemoval = namespace !== undefined
+        && entry.settingsPath.length === 0
+        && adapterNs === entry.settingsNs
+        && entry.provider !== 'deepseek-account'
+        && recordsRemovals
+      const removal: ProviderRemoval | undefined = removed.has(entry.provider)
+        ? undefined
+        : profileRemoval
+          ? 'profile'
+          : builtInRemoval ? 'built-in' : undefined
       return {
         entry,
         configured,
-        removable,
-        adapterNs: namespace === undefined ? entry.settingsNs : adapterNsOf(namespace, namespaces.get(PI_AI_ADAPTER_NS), this.schema),
+        ...removal === undefined ? {} : { removal },
+        adapterNs,
         apiKeyEnv: entry.provider === 'deepseek-account' ? undefined : apiKeyEnvOf(namespace, entry.settingsPath, this.schema),
         credential: undefined,
       }
@@ -345,6 +400,7 @@ export class ModelsSettingsStore {
         }
       })
       s.namespaces = namespaces
+      s.removedProviders = removedProviders
     })
   }
 
@@ -354,6 +410,16 @@ export class ModelsSettingsStore {
     const pending = [...this.pendingLoads]
     this.pendingLoads.clear()
     for (const load of pending) settle(load)
+  }
+
+  /**
+   * Fold one settings write answer into the shared mirror this page derives
+   * from, so the write a card just committed is what its refresh reads instead
+   * of an answer the Host read before it committed.
+   * @param view - the namespace view the write answered with.
+   */
+  acceptNamespaceWrite(view: SettingsNamespaceView): void {
+    this.describeFace.acceptView(view)
   }
 
   /** Publish the current joined read's failure text. */

@@ -103,7 +103,13 @@ describe('ui-settings-models apply', () => {
       const value = createSnapshotStore<boolean | undefined>(undefined)
       const read = (): boolean | undefined => value.getSnapshot()
       const ref = { get: read, getSnapshot: read, subscribe: (fn: () => void) => value.subscribe(fn) }
-      await ctx.plugin({ inject: [...inject], apply }, { credentialOnboarding: ref }).await()
+      // The page reads removals through the settings mirror, not this Config.
+      const removed = createSnapshotStore<string[] | undefined>(undefined)
+      const removedRead = (): string[] | undefined => removed.getSnapshot()
+      const removedRef = {
+        get: removedRead, getSnapshot: removedRead, subscribe: (fn: () => void) => removed.subscribe(fn),
+      }
+      await ctx.plugin({ inject: [...inject], apply }, { credentialOnboarding: ref, removedProviders: removedRef }).await()
       const source = automaticSource(slots)
       expect(source.getSnapshot()).toBe(true)
       const listener = vi.fn()

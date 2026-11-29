@@ -103,6 +103,14 @@ const NAMESPACES = [
     secrets: [],
     revision: 0,
   },
+  {
+    ns: 'ui-settings-models',
+    schema: {},
+    value: { credentialOnboarding: true, removedProviders: [] },
+    autoGenerate: true, applies: 'live' as const,
+    secrets: [],
+    revision: 2,
+  },
 ]
 
 function api(overrides: {
@@ -178,7 +186,7 @@ describe('ModelsSettingsStore', () => {
       .toEqual({ NATIVE_64: { configured: false, writable: true } })
   })
 
-  it('joins rows with configured, removable, and credential state', async () => {
+  it('joins rows with configured, removal, and credential state', async () => {
     const { ctx, mirror, seenRefs } = api()
     const store = new ModelsSettingsStore(ctx, settingsSchema, mirror)
     await store.load()
@@ -186,29 +194,102 @@ describe('ModelsSettingsStore', () => {
     expect(state.status).toBe('ready')
     expect(state.writable).toBe(true)
     expect(state.credentialError).toBeNull()
+    expect(state.removedProviders).toEqual([])
     // Named references first (rows order), then the derived <ROUTE>_API_KEY
     // of every row whose profile names none — one batched describe.
     expect(seenRefs).toEqual([['DEEPSEEK_API_KEY', 'OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'GHOST_API_KEY']])
     const byProvider = new Map(state.rows.map(row => [row.entry.provider, row]))
     expect(byProvider.get('deepseek-official')).toMatchObject({
       configured: true,
-      removable: false,
+      removal: 'built-in',
       adapterNs: 'llm-deepseek',
       apiKeyEnv: 'DEEPSEEK_API_KEY',
       credential: { configured: false, writable: true },
     })
     expect(byProvider.get('openai')).toMatchObject({
       configured: true,
-      removable: true,
+      removal: 'profile',
       adapterNs: 'llm-pi-ai',
       apiKeyEnv: 'OPENAI_API_KEY',
       credential: { configured: true },
     })
-    expect(byProvider.get('anthropic')).toMatchObject({ configured: false, removable: false })
+    expect(byProvider.get('anthropic')).toMatchObject({ configured: false })
+    expect(byProvider.get('anthropic')?.removal).toBeUndefined()
     expect(byProvider.get('anthropic')?.apiKeyEnv).toBeUndefined()
     // A route without a mounted namespace keeps its directory address as its adapter.
-    expect(byProvider.get('ghost')).toMatchObject({ configured: false, removable: false, adapterNs: '' })
+    expect(byProvider.get('ghost')).toMatchObject({ configured: false, adapterNs: '' })
+    expect(byProvider.get('ghost')?.removal).toBeUndefined()
     expect(state.namespaces.get('llm-pi-ai')?.ns).toBe('llm-pi-ai')
+  })
+
+  it('lists removed built-in providers without offering their deletion again', async () => {
+    const { ctx, mirror } = api({
+      describeSettings: () => Promise.resolve(remoteOk({
+        writable: true,
+        hasDocument: false,
+        namespaces: NAMESPACES.map(namespace => namespace.ns === 'ui-settings-models'
+          ? { ...namespace, value: { credentialOnboarding: true, removedProviders: ['deepseek-official'] }, revision: 3 }
+          : namespace),
+      })),
+    })
+    const store = new ModelsSettingsStore(ctx, settingsSchema, mirror)
+    await store.load()
+    const state = store.store.getSnapshot()
+    expect(state.removedProviders).toEqual(['deepseek-official'])
+    // The provider keeps its directory row and its configuration; only the
+    // page's listing decision changed.
+    expect(state.rows.find(row => row.entry.provider === 'deepseek-official')).toMatchObject({ configured: true })
+    expect(state.rows.find(row => row.entry.provider === 'deepseek-official')?.removal).toBeUndefined()
+    expect(state.rows.find(row => row.entry.provider === 'openai')).toMatchObject({ removal: 'profile' })
+  })
+
+  it('reads only route ids from the stored removal list', async () => {
+    const cases: Array<[JsonValue, string[]]> = [
+      [['deepseek-official', 7], ['deepseek-official']],
+      ['deepseek-official', []],
+      [null, []],
+    ]
+    for (const [stored, expected] of cases) {
+      const { ctx, mirror } = api({
+        describeSettings: () => Promise.resolve(remoteOk({
+          writable: true,
+          hasDocument: false,
+          namespaces: NAMESPACES.map(namespace => namespace.ns === 'ui-settings-models'
+            ? { ...namespace, value: { credentialOnboarding: true, removedProviders: stored } }
+            : namespace),
+        })),
+      })
+      const store = new ModelsSettingsStore(ctx, settingsSchema, mirror)
+      await store.load()
+      expect(store.store.getSnapshot().removedProviders).toEqual(expected)
+    }
+  })
+
+  it('keeps no removals without the namespace that records them', async () => {
+    const { ctx, mirror } = api({
+      describeSettings: () => Promise.resolve(remoteOk({
+        writable: true,
+        hasDocument: false,
+        namespaces: NAMESPACES.filter(namespace => namespace.ns !== 'ui-settings-models'),
+      })),
+    })
+    const store = new ModelsSettingsStore(ctx, settingsSchema, mirror)
+    await store.load()
+    expect(store.store.getSnapshot().removedProviders).toEqual([])
+  })
+
+  it('offers no built-in removal without the namespace that records it', async () => {
+    const { ctx, mirror } = api({
+      describeSettings: () => Promise.resolve(remoteOk({
+        writable: true,
+        hasDocument: false,
+        namespaces: NAMESPACES.filter(namespace => namespace.ns !== 'ui-settings-models'),
+      })),
+    })
+    const store = new ModelsSettingsStore(ctx, settingsSchema, mirror)
+    await store.load()
+    // A page that cannot record the decision cannot offer it either.
+    expect(store.store.getSnapshot().rows.find(row => row.entry.provider === 'deepseek-official')?.removal).toBeUndefined()
   })
 
   it('names the pi-ai adapter for a namespace whose whole form is a pi-ai profile, and the namespace itself otherwise', async () => {
@@ -242,7 +323,9 @@ describe('ModelsSettingsStore', () => {
     await store.load()
     const team = store.store.getSnapshot().rows.find(entry => entry.entry.provider === 'team')
     // The row's whole config section is the route's profile, and the row is not the page's to remove.
-    expect(team).toMatchObject({ configured: true, removable: false, adapterNs: 'llm-pi-ai', apiKeyEnv: 'TEAM_KEY' })
+    expect(team).toMatchObject({ configured: true, adapterNs: 'llm-pi-ai', apiKeyEnv: 'TEAM_KEY' })
+    // A pi-ai provider row is a composition layer's own row, so the page never deletes it.
+    expect(team?.removal).toBeUndefined()
   })
 
   it('degrades the credential badge, not the page, when the credential domain fails', async () => {
@@ -482,7 +565,7 @@ describe('edge joins', () => {
     const store = new ModelsSettingsStore(ctx, settingsSchema, mirror)
     await store.load()
     const state = store.store.getSnapshot()
-    expect(state.rows[0]).toMatchObject({ configured: true, removable: false })
+    expect(state.rows[0]).toMatchObject({ configured: true })
     expect(state.rows[0]?.apiKeyEnv).toBeUndefined()
   })
 
